@@ -3,23 +3,45 @@
 //! cancel, Dots that move from their body and wire from just outside it, and the port names, tooltip and footer
 //! description a node's kind gives.
 
-use craft_behavior::{CanvasTransform, EditEvent, Selection, keyed};
+use craft_behavior::{CanvasTransform, EditEvent, IconId, Selection, keyed};
+use craft_host::target::Os;
+use craft_keymap::{Mods, Platform};
 use craft_ui::contract::tooltip::DELAY;
-use craft_ui::contract::{Bind, CollectionEvent, Props as _, ShowCollection as _, SpaceAction};
+use craft_ui::contract::{Bind, CollectionEvent, Props as _, ShowCollection as _, SpaceAction, TooltipSpec, lead_position};
 use craft_ui::graph::{
     Node, NodeEvent, NodeFooter, NodeGraph, NodeHeader, NodeId, NodeKind, NodeShape, NodeTextBounds, PortDirection, PortLabels, PortRef, Wire,
     WireEvent,
 };
+use craft_ui::primitives::IconSpec;
 use craft_ui::runtime::commands::{AppCatalog, Binding, CommandDef, CommandInput, CommandScope};
 use craft_ui::runtime::frame::take_output;
 use craft_ui::style::{DataColor, StyleCx};
+use craft_ui::testing::focus::AccessActionKind;
 use craft_ui::testing::{Fixture, pointer, trial};
 use egui::{Key, Modifiers, Pos2, Rect, Vec2};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 /// A card's size, in document units.
 const CARD: Vec2 = Vec2::new(100.0, 60.0);
+
+#[trial]
+fn default_ports_are_placed_on_the_side_the_wire_uses() {
+    struct InputAndOutput;
+
+    impl NodeKind for InputAndOutput {
+        fn port_count(&self) -> usize {
+            2
+        }
+
+        fn port_direction(&self, port: usize) -> PortDirection {
+            if port == 0 { PortDirection::Input } else { PortDirection::Output }
+        }
+    }
+
+    assert_eq!(InputAndOutput.port_offset(0, CARD), Vec2::new(0.0, 20.0));
+    assert_eq!(InputAndOutput.port_offset(1, CARD), Vec2::new(CARD.x, 40.0));
+}
 
 /// A kind with an input on the left and an output on the right.
 #[derive(Clone)]
@@ -38,6 +60,11 @@ struct Kind {
     overlay: bool,
     /// Its footer sits under the card (`NodeFooter::below`).
     below: bool,
+    /// Its overlay header is a light band whose title is white, centred and kept while hovered
+    /// (`NodeHeader::ink`, `centered`, `keeps_title`).
+    white_title: bool,
+    /// Its header shows an icon at its end (`NodeHeader::icon`).
+    icon: bool,
 }
 
 impl Kind {
@@ -53,6 +80,8 @@ impl Kind {
             any: false,
             overlay: false,
             below: false,
+            white_title: false,
+            icon: false,
         }
     }
 }
@@ -103,6 +132,11 @@ impl NodeKind for Kind {
     }
 
     fn header(&self, _cx: &StyleCx<'_>) -> Option<NodeHeader> {
+        if self.white_title {
+            let band = NodeHeader::new(DataColor::new(egui::Color32::from_rgb(240, 220, 120)), 18.0).overlay();
+            let band = band.ink(DataColor::new(egui::Color32::WHITE)).centered().keeps_title();
+            return Some(if self.icon { band.icon(IconSpec::svg(IconId::new("pin"))) } else { band });
+        }
         self.overlay.then(|| NodeHeader::new(DataColor::new(egui::Color32::from_rgb(40, 120, 140)), 18.0).overlay())
     }
 }
@@ -116,6 +150,8 @@ struct Rig {
     wire_events: Rc<RefCell<Vec<WireEvent>>>,
     nodes: Rc<RefCell<Selection<NodeId>>>,
     wired: Rc<RefCell<Selection<u64>>>,
+    enabled: Rc<Cell<bool>>,
+    read_only: Rc<Cell<bool>>,
 }
 
 /// How a rig's graph is shown.
@@ -133,6 +169,7 @@ struct Setup {
     on_pull: Option<Kind>,
     /// The graph keeps its wire selection in its own memory (`Bind::kept`) instead of the rig's.
     kept_wires: bool,
+    deletable: bool,
 }
 
 impl Setup {
@@ -149,6 +186,7 @@ impl Setup {
             bounds: NodeTextBounds::default(),
             on_pull: None,
             kept_wires: false,
+            deletable: false,
         }
     }
 }
@@ -158,8 +196,12 @@ fn rig(setup: Setup) -> Rig {
     let wire_events = Rc::new(RefCell::new(Vec::new()));
     let nodes = Rc::new(RefCell::new(Selection::default()));
     let wired = Rc::new(RefCell::new(Selection::default()));
+    let enabled = Rc::new(Cell::new(true));
+    let enabled_in = enabled.clone();
+    let read_only = Rc::new(Cell::new(false));
+    let read_only_in = read_only.clone();
     let (events_in, wires_in, nodes_in, wired_in) = (events.clone(), wire_events.clone(), nodes.clone(), wired.clone());
-    let Setup { mut kinds, places, sizes, wires, zoom, pan, labels, bounds, on_pull, kept_wires } = setup;
+    let Setup { mut kinds, places, sizes, wires, zoom, pan, labels, bounds, on_pull, kept_wires, deletable } = setup;
     let mut rects: Vec<Rect> = places.iter().zip(&sizes).map(|(place, size)| Rect::from_min_size(*place, *size)).collect();
     let mut fixture = Fixture::new(move |ui| {
         let pulled = {
@@ -169,6 +211,10 @@ fn rig(setup: Setup) -> Rig {
             let (mut nodes, mut wired) = (nodes_in.borrow_mut(), wired_in.borrow_mut());
             let graph = NodeGraph::new(&rects, &shown, &wires)
                 .label("Graph")
+                .enabled(enabled_in.get())
+                .read_only(read_only_in.get())
+                .tooltip(TooltipSpec::new("Graph editor").disabled_text("Graph unavailable"))
+                .deletable(deletable)
                 .selection(Bind::bound(&mut *nodes))
                 .wire_selection(if kept_wires { Bind::kept() } else { Bind::bound(&mut *wired) })
                 .port_labels(labels)
@@ -190,7 +236,7 @@ fn rig(setup: Setup) -> Rig {
         }
     });
     fixture.room(Vec2::new(400.0, 300.0)).settle();
-    Rig { fixture, events, wire_events, nodes, wired }
+    Rig { fixture, events, wire_events, nodes, wired, enabled, read_only }
 }
 
 impl Rig {
@@ -291,12 +337,14 @@ fn bounded_node_text_keeps_its_screen_size_at_any_zoom() {
     let kind = Kind { footer: Some("Flat"), ..Kind::new("Blend", ["in", "out"]) };
     let bounds = NodeTextBounds::default().title(9.0, 14.0).footer(8.0, 12.0);
     let heights = |zoom: f32, bounds: NodeTextBounds| {
-        let rig = rig(Setup { zoom, bounds, ..Setup::cards(vec![kind.clone()], vec![Pos2::new(20.0, 20.0)]) });
+        let rig = rig(Setup { zoom, bounds, sizes: vec![CARD / zoom.min(1.0)], ..Setup::cards(vec![kind.clone()], vec![Pos2::new(20.0, 20.0)]) });
         let height = |text: &str| rig.fixture.texts().iter().find(|run| run.text == text).map_or(0.0, |run| run.rect.height());
         (height("Blend"), height("Flat"))
     };
     let (free, held) = (heights(0.25, NodeTextBounds::default()), heights(0.25, bounds));
     assert!(held.0 > free.0 && held.1 > free.1, "zoomed out, bounded text is larger than zoomed text: {held:?} against {free:?}");
+    let (held, limited) = (heights(0.05, bounds), heights(0.05, bounds.max_local_size(96.0)));
+    assert!(held.0 > limited.0 && held.1 > limited.1, "overview shaping limits apply when requested: {held:?} against {limited:?}");
     let (free, held) = (heights(3.0, NodeTextBounds::default()), heights(3.0, bounds));
     assert!(held.0 < free.0 && held.1 < free.1, "zoomed in, bounded text is smaller than zoomed text: {held:?} against {free:?}");
 }
@@ -594,6 +642,164 @@ fn a_kept_wire_selection_reads_back_the_wires_it_holds() {
     assert!(nodes(&rig).is_empty(), "a secondary click on a wire the graph does not hold selects it alone");
 }
 
+#[trial]
+fn keyboard_focus_can_move_between_and_select_visible_wires() {
+    let kinds = vec![Kind::new("A", ["A in", "A out"]), Kind::new("B", ["B in", "B out"]), Kind::new("C", ["C in", "C out"])];
+    let places = vec![Pos2::new(40.0, 40.0), Pos2::new(240.0, 40.0), Pos2::new(440.0, 180.0)];
+    let wires = vec![Wire::new(11, port(0, 1), port(1, 0)), Wire::new(12, port(1, 1), port(2, 0))];
+    let mut rig = rig(Setup { wires, zoom: 0.75, pan: Vec2::new(15.0, 20.0), deletable: true, ..Setup::cards(kinds, places) });
+    *rig.nodes.borrow_mut() = Selection::single(NodeId::new(0));
+    rig.fixture.settle();
+    let wire = craft_behavior::PartKey::new("wire");
+    let focused = |rig: &Rig| rig.fixture.focused_stop().and_then(|(_, part)| part);
+    for _ in 0..8 {
+        if focused(&rig) == Some(wire.at(11)) {
+            break;
+        }
+        rig.fixture.key(Key::Tab, Modifiers::NONE).settle();
+    }
+    assert_eq!(focused(&rig), Some(wire.at(11)), "Tab reaches the wire group");
+    assert!(rig.fixture.by_label("Wire from A out to B in").is_some(), "the focused wire names both ports");
+    rig.fixture.key(Key::ArrowRight, Modifiers::NONE).settle();
+    assert_eq!(focused(&rig), Some(wire.at(12)), "an arrow moves to the next wire");
+    assert!(rig.wires_selected().is_empty(), "moving focus does not select a wire");
+    let (owner, _) = rig.fixture.focused_stop().expect("the graph owns the focused wire");
+    let ends = Rect::from_two_pos(rig.at("B out"), rig.at("C in"));
+    for (before, after, by_access) in [(&[11, 12][..], &[11, 12][..], false), (&[11][..], &[12][..], true)] {
+        *rig.wired.borrow_mut() = Selection::new(before.to_vec(), None, None);
+        rig.fixture.settle();
+        assert_eq!(lead_position(rig.fixture.ctx(), owner), Some(0), "the graph still has a node lead");
+        rig.events.borrow_mut().clear();
+        rig.wire_events.borrow_mut().clear();
+        if by_access {
+            let target = rig.fixture.by_label("Wire from B out to C in").expect("the wire has an accessibility node");
+            rig.fixture.access(AccessActionKind::ShowContextMenu, &target).settle();
+        } else {
+            rig.fixture.key(Key::F10, Modifiers::SHIFT).settle();
+        }
+        let events = rig.wire_events.borrow();
+        let [WireEvent::ContextMenu { wire: 12, at, .. }] = events.as_slice() else {
+            panic!("the context request asks for the wire's menu once: {events:?}");
+        };
+        assert!(ends.contains(*at), "the menu opens between the displayed wire's ports, at {at:?}");
+        assert!(!rig.events.borrow().iter().any(|event| matches!(event, CollectionEvent::ContextMenu(_))), "the node lead gets no menu");
+        assert_eq!(rig.wires_selected().as_slice(), after, "the menu uses secondary wire selection");
+        assert_eq!(rig.nodes.borrow().contains(&NodeId::new(0)), before.contains(&12), "the node stays selected when the wire was selected");
+    }
+    for key in [Key::Enter, Key::Space] {
+        *rig.nodes.borrow_mut() = Selection::single(NodeId::new(0));
+        *rig.wired.borrow_mut() = Selection::default();
+        rig.fixture.settle();
+        rig.events.borrow_mut().clear();
+        rig.fixture.key(key, Modifiers::NONE).settle();
+        assert_eq!(rig.wires_selected(), [12], "{key:?} selects the focused wire");
+        assert!(rig.nodes.borrow().items.is_empty(), "{key:?} clears the node selection");
+        assert!(!rig.events.borrow().iter().any(|event| matches!(event, CollectionEvent::Activate(_))), "{key:?} does not activate the node lead");
+    }
+    for key in [Key::Delete, Key::Backspace] {
+        assert_eq!(focused(&rig), Some(wire.at(12)), "the selected wire still has focus");
+        assert_eq!(lead_position(rig.fixture.ctx(), owner), Some(0), "the node lead survives wire selection");
+        rig.events.borrow_mut().clear();
+        rig.fixture.key(key, Modifiers::NONE).settle();
+        assert!(!rig.events.borrow().iter().any(|event| matches!(event, CollectionEvent::Delete(_))), "{key:?} on a wire leaves the nodes alone");
+    }
+
+    *rig.nodes.borrow_mut() = Selection::single(NodeId::new(0));
+    *rig.wired.borrow_mut() = Selection::default();
+    rig.enabled.set(false);
+    rig.fixture.settle();
+    assert_eq!(focused(&rig), Some(wire.at(12)), "the disabled reason keeps the wire focusable");
+    for (key, mods) in [(Key::Enter, Modifiers::NONE), (Key::Space, Modifiers::NONE), (Key::Space, Modifiers::CTRL)] {
+        rig.fixture.key(key, mods).settle();
+        assert!(rig.wires_selected().is_empty(), "{key:?} leaves the disabled graph's wire selection alone");
+        assert!(rig.nodes.borrow().contains(&NodeId::new(0)), "{key:?} leaves the disabled graph's node selection alone");
+    }
+    rig.events.borrow_mut().clear();
+    rig.wire_events.borrow_mut().clear();
+    rig.fixture.key(Key::F10, Modifiers::SHIFT).settle();
+    assert!(rig.wire_events.borrow().is_empty(), "the disabled wire has no menu");
+    assert!(!rig.events.borrow().iter().any(|event| matches!(event, CollectionEvent::ContextMenu(_))), "the node lead gets no menu either");
+    rig.enabled.set(true);
+    rig.fixture.settle();
+
+    rig.click(rig.at("A"), Modifiers::NONE);
+    rig.events.borrow_mut().clear();
+    rig.fixture.key(Key::Delete, Modifiers::NONE).settle();
+    assert!(
+        rig.events.borrow().iter().any(|event| matches!(event, CollectionEvent::Delete(keys) if keys.as_slice() == [NodeId::new(0)])),
+        "Delete on a node requests deletion of that node"
+    );
+}
+
+/// Read-only prevents edits, while selection through each wire input remains available.
+/// Full frame passes exercise four input routes across the enabled/read-only state combinations, with the macOS and
+/// Windows key tables.
+#[trial]
+fn wire_selection_stays_available_in_read_only_graphs() {
+    let kinds = vec![Kind::new("A", ["A in", "A out"]), Kind::new("B", ["B in", "B out"])];
+    let places = vec![Pos2::new(40.0, 40.0), Pos2::new(240.0, 40.0)];
+    let wires = vec![Wire::new(11, port(0, 1), port(1, 0))];
+    let mut rig = rig(Setup { wires, ..Setup::cards(kinds, places) });
+    let part = craft_behavior::PartKey::new("wire").at(11);
+    for _ in 0..8 {
+        if rig.fixture.focused_stop().is_some_and(|(_, focused)| focused == Some(part)) {
+            break;
+        }
+        rig.fixture.key(Key::Tab, Modifiers::NONE).settle();
+    }
+    assert_eq!(rig.fixture.focused_stop().and_then(|(_, focused)| focused), Some(part));
+    for (os, platform) in [(Os::Mac, Platform::Mac), (Os::Windows, Platform::Windows)] {
+        rig.fixture.os(os);
+        // The modifiers a native key event carries on `platform`.
+        let (control, command) = (Mods::CTRL.to_egui(platform), Mods::CMD.to_egui(platform));
+        for read_only in [false, true] {
+            rig.read_only.set(read_only);
+            for enabled in [true, false] {
+                rig.enabled.set(enabled);
+                for action in 0..4 {
+                    *rig.nodes.borrow_mut() = Selection::single(NodeId::new(0));
+                    *rig.wired.borrow_mut() = Selection::default();
+                    rig.fixture.settle();
+                    rig.events.borrow_mut().clear();
+                    match action {
+                        0 => {
+                            rig.fixture.key(Key::Enter, Modifiers::NONE);
+                        }
+                        1 => {
+                            rig.fixture.key(Key::Space, Modifiers::NONE);
+                        }
+                        2 => {
+                            // Control+Space toggles on every platform; on macOS Cmd+Space is left to the system.
+                            rig.fixture.key(Key::Space, control);
+                        }
+                        _ => {
+                            let target = rig.fixture.by_label("Wire from A out to B in").expect("the wire node");
+                            rig.fixture.access(AccessActionKind::Click, &target);
+                        }
+                    }
+                    rig.fixture.settle();
+                    let case = format!("{os:?}, input {action}, read_only {read_only}, enabled {enabled}");
+                    assert_eq!(rig.wires_selected(), if enabled { vec![11] } else { vec![] }, "{case}");
+                    let keeps_nodes = !enabled || action == 2;
+                    assert_eq!(rig.nodes.borrow().contains(&NodeId::new(0)), keeps_nodes, "only a plain enabled selection clears nodes: {case}");
+                    assert!(
+                        !rig.events.borrow().iter().any(|event| matches!(event, CollectionEvent::Activate(_))),
+                        "wire input never activates a node: {case}"
+                    );
+                    if action == 2 && enabled {
+                        rig.fixture.key(Key::Space, control).settle();
+                        assert!(rig.wires_selected().is_empty(), "toggle removes an already selected wire: {case}");
+                        if os == Os::Mac {
+                            rig.fixture.key(Key::Space, command).settle();
+                            assert!(rig.wires_selected().is_empty(), "Cmd+Space does not toggle the wire on macOS: {case}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// A press on a wire that moves past the slop reports `Pulled` once; a node the app inserts and selects in that pass
 /// follows the pointer, as the graph's one free move, which commits once.
 #[trial]
@@ -774,4 +980,137 @@ fn an_overlay_header_clears_while_the_pointer_is_over_its_node() {
 
     rig.fixture.frame(vec![pointer::moved(card.center())]).settle();
     assert!(shown_text(&rig, "Blur").is_none(), "the band and its title clear while hovered");
+}
+
+/// The inks of the text runs reading `text` that a new frame paints.
+fn inks_of(rig: &mut Rig, text: &str) -> Vec<egui::Color32> {
+    let ink = |shape: &egui::epaint::TextShape| {
+        shape
+            .galley
+            .job
+            .sections
+            .first()
+            .map(|section| section.format.color)
+            .filter(|color| *color != egui::Color32::PLACEHOLDER)
+            .unwrap_or(shape.fallback_color)
+    };
+    rig.fixture
+        .frame_shapes()
+        .iter()
+        .filter_map(|shape| match shape {
+            egui::Shape::Text(run) if run.galley.text() == text => Some(ink(run)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A header asked for a white, centred title that it keeps paints it white and centred on a light band, where the
+/// theme's ink would be dark, and keeps it white over a dark shadow while the band clears under the pointer.
+#[trial]
+fn a_header_that_keeps_a_white_title_shows_it_centred_and_shadowed_while_hovered() {
+    for icon in [false, true] {
+        a_kept_white_title_shows_centred_and_shadowed(icon);
+    }
+}
+
+/// The header trial's checks, with or without an icon at the band's end: an icon must not pull a centred title off
+/// the band's centre, at rest or while hovered.
+fn a_kept_white_title_shows_centred_and_shadowed(icon: bool) {
+    let kinds = vec![Kind { white_title: true, icon, ..Kind::new("Blur", ["Blur in", "Blur out"]) }];
+    let mut rig = rig(Setup::cards(kinds, vec![Pos2::new(120.0, 60.0)]));
+    let card = rig.fixture.by_label("Blur").expect("the node shows").rect;
+    let title = shown_text(&rig, "Blur").expect("the title shows at rest");
+    assert!((title.center().x - card.center().x).abs() < 1.0, "icon {icon}: the title {title:?} centres on the card {card:?}");
+    assert_eq!(inks_of(&mut rig, "Blur"), vec![egui::Color32::WHITE], "one white title on the light band");
+
+    // The band's fill shows at rest, so its absence while hovered is the header's doing.
+    let band = egui::Color32::from_rgb(240, 220, 120);
+    let fills = |rig: &mut Rig| {
+        let shapes = rig.fixture.frame_shapes();
+        shapes.iter().filter(|shape| matches!(shape, egui::Shape::Rect(rect) if rect.fill == band)).count()
+    };
+    assert!(fills(&mut rig) > 0, "icon {icon}: the band's fill shows at rest");
+
+    rig.fixture.frame(vec![pointer::moved(card.center())]).settle();
+    let title = shown_text(&rig, "Blur").expect("the title stays while hovered");
+    // The first run reading the title may be a shadow copy, a unit off the title.
+    assert!((title.center().x - card.center().x).abs() < 1.5, "icon {icon}: the title {title:?} stays centred");
+    let inks = inks_of(&mut rig, "Blur");
+    assert_eq!(inks.last(), Some(&egui::Color32::WHITE), "the title is painted white, over its shadow: {inks:?}");
+    assert_eq!(fills(&mut rig), 0, "icon {icon}: the band's fill clears while hovered, and only the title stays");
+    let dark = |ink: &&egui::Color32| egui::Rgba::from(**ink).intensity() < 0.5;
+    assert!(inks.iter().filter(dark).count() > 1, "a dark shadow rings the title: {inks:?}");
+}
+
+#[trial]
+fn a_wire_with_both_ends_outside_the_view_can_be_selected_and_marqueed() {
+    let kinds = vec![Kind::new("Source", ["in", "out"]), Kind::new("Destination", ["in", "out"])];
+    let mut setup = Setup::cards(kinds, vec![Pos2::new(-2300.0, 120.0), Pos2::new(2700.0, 120.0)]);
+    setup.wires.push(Wire::new(40, port(0, 1), port(1, 0)));
+    let mut rig = rig(setup);
+    let graph = rig.fixture.by_label("Graph").expect("graph");
+    let crossing = graph.rect.min + Vec2::new(150.0, 120.0 + CARD.y * 0.5);
+    rig.click(crossing, Modifiers::NONE);
+    assert_eq!(rig.wires_selected(), [40]);
+    rig.click(crossing - Vec2::splat(16.0), Modifiers::NONE);
+    assert!(rig.wires_selected().is_empty());
+    rig.drag(crossing - Vec2::splat(8.0), crossing + Vec2::splat(8.0));
+    assert_eq!(rig.wires_selected(), [40]);
+}
+
+#[trial]
+fn a_high_port_instance_detaches_the_wire_at_its_last_input_after_a_move() {
+    use std::cell::Cell;
+    struct Wide;
+    impl NodeKind for Wide {
+        fn port_direction(&self, _port: usize) -> PortDirection {
+            PortDirection::Input
+        }
+        fn title(&self) -> &str {
+            "Wide instance"
+        }
+        fn port_count(&self) -> usize {
+            320
+        }
+        fn port_name(&self, i: usize) -> String {
+            format!("Input {i}")
+        }
+        fn port_offset(&self, i: usize, size: Vec2) -> Vec2 {
+            Vec2::new(0.0, if i == 319 { 0.5 * size.y } else { -2000.0 - i as f32 * 16.0 })
+        }
+    }
+    let offset = Rc::new(Cell::new(0.0));
+    let position = offset.clone();
+    let detached = Rc::new(Cell::new(None));
+    let result = detached.clone();
+    let source_kind = Kind::new("Source", ["first", "out"]);
+    let wide = Wide;
+    let mut fixture = Fixture::new(move |ui| {
+        let kinds: [&dyn NodeKind; 2] = [&source_kind, &wide];
+        let rects = [Rect::from_min_size(Pos2::new(15.0, 20.0), CARD), Rect::from_min_size(Pos2::new(260.0, 50.0 + position.get()), CARD)];
+        let wires = [Wire::new(77, port(0, 1), port(1, 319))];
+        let ids = [NodeId::new(0), NodeId::new(1)];
+        let source = keyed(&ids, |id: &NodeId| *id);
+        let out = NodeGraph::new(&rects, &kinds, &wires).geometry_changes(1, &[NodeId::new(1)]).label("Wide graph").show_items(
+            ui,
+            &source,
+            &mut |id, _| Node::new(*id, kinds[id.0 as usize]),
+        );
+        for event in out.collection.events {
+            if let CollectionEvent::Item(_, NodeEvent::WireEnded { detached, .. }) = event {
+                result.set(detached);
+            }
+        }
+    });
+    fixture.settle();
+    let before = fixture.by_label("Input 319").expect("last input").center();
+    offset.set(65.0);
+    fixture.frame(vec![]).settle();
+    let from = fixture.by_label("Input 319").expect("moved last input").center();
+    assert!(from.y > before.y);
+    fixture.frame(vec![pointer::moved(from), pointer::press(from)]);
+    let to = from - Vec2::splat(25.0);
+    fixture.frame(vec![pointer::moved(to)]);
+    fixture.frame(vec![pointer::release(to)]).settle();
+    assert_eq!(detached.get(), Some(77));
 }
