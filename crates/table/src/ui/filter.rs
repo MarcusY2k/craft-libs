@@ -11,8 +11,8 @@ use craft_ui::primitives::IconSpec;
 use craft_ui::style::{ComponentStyle, FocusLook, IconLook, StyleCx, SurfaceLook};
 use egui::{Rect, Response, Vec2, pos2};
 
-#[cfg(feature = "screen-testing")]
-mod stories;
+#[cfg(feature = "suite")]
+pub(crate) mod stories;
 
 craft_ui::words! {
     /// The filter button's words, English by default.
@@ -149,7 +149,7 @@ impl Component for FilterButton {
         let base = if self.filtered { "funnel" } else { "chevron_down" };
         draw.icon(slot(base_x), &IconSpec::svg(IconId::new(base)).color(color));
         if let Some(sort) = &self.sort {
-            let arrow = if sort.descending { "sort_descending" } else { "sort_ascending" };
+            let arrow = if sort.descending { "arrow_down" } else { "arrow_up" };
             draw.icon(slot(arrow_x), &IconSpec::svg(IconId::new(arrow)).color(color));
         }
     }

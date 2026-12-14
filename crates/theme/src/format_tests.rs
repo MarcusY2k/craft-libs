@@ -97,6 +97,27 @@ fn round_trip_keeps_values_and_unknown_keys() {
     assert_eq!(format::write(&again).unwrap(), text, "writing is stable");
 }
 
+/// An app's own `shape` replaces the theme's for that app only (WordCraft's rounded-rectangle buttons under
+/// ArtCraft's capsules), and it is written back.
+#[test]
+fn an_apps_own_shape_replaces_the_themes_for_that_app() {
+    let mut v = full();
+    v["apps"]["photocraft"]["shape"] = json!({ "button_radius": 4 });
+    let file = parse_value(&v).unwrap();
+    let id = AppId::parse("photocraft").unwrap();
+    assert_eq!(file.theme.apps.get(&id).and_then(|app| app.shape).and_then(|shape| shape.button_radius), Some(4.0));
+    let appearance = super::semantic_tests::app(Mode::Light, Contrast::Standard);
+    let own = crate::resolve(&file.theme, appearance, Some(&id)).tokens.shape.radius.button;
+    let theirs = crate::resolve(&file.theme, appearance, None).tokens.shape.radius.button;
+    assert_eq!(own, 4.0, "the app's buttons take its own radius");
+    assert_ne!(theirs, 4.0, "other apps keep the theme's");
+    let written: Value = serde_json::from_str(&format::write(&file).unwrap()).unwrap();
+    assert_eq!(written.pointer("/apps/photocraft/shape/button_radius"), Some(&json!(4.0)));
+    let mut bad = full();
+    bad["apps"]["photocraft"]["shape"] = json!({ "button_radius": -1 });
+    assert!(!errors(&bad).is_empty(), "an app's shape is checked as a theme's");
+}
+
 /// A pack set on a file without one is written; clearing it removes the key and keeps the file's unknown keys; a
 /// value that is not a well-formed pack id is an error at its key.
 #[test]
@@ -163,4 +184,21 @@ fn reference_cycles_are_errors() {
     );
     let e = errors(&with_light(json!({ "text.muted": "{text.muted}" })));
     assert_eq!(e.len(), 1, "{e:?}");
+}
+
+/// Theme files written when `shape.grip` and `shape.locator` were theme values still load: the keys are unknown keys of
+/// `shape`, which the file keeps when it is written back, and the theme resolves as without them.
+#[test]
+fn old_shape_grip_and_locator_keys_load_and_are_kept() {
+    let appearance = super::semantic_tests::app(Mode::Dark, Contrast::Standard);
+    let plain = parse_value(&full()).unwrap();
+    let mut v = full();
+    v["shape"]["grip"] = json!({ "mark": "bar", "count": 3, "length": 18, "width": 3 });
+    v["shape"]["locator"] = json!({ "cell": 9, "square": 5 });
+    let file = parse_value(&v).unwrap();
+    assert_eq!(file.theme, plain.theme, "the two keys set nothing");
+    assert_eq!(crate::resolve(&file.theme, appearance, None).tokens, crate::resolve(&plain.theme, appearance, None).tokens);
+    let written: Value = serde_json::from_str(&format::write(&file).unwrap()).unwrap();
+    assert_eq!(written.pointer("/shape/grip"), v.pointer("/shape/grip"), "the grip key stays");
+    assert_eq!(written.pointer("/shape/locator"), v.pointer("/shape/locator"), "the locator key stays");
 }

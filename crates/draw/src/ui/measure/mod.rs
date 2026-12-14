@@ -5,16 +5,16 @@
 //! The Ruler line is document state outside the undo history: the tool reports `EditEvent<Option<RulerLine>>` and the
 //! app stores the line.
 
-mod bar;
+pub(crate) mod bar;
 mod distances;
 mod model;
-mod overlay;
-#[cfg(feature = "screen-testing")]
-mod stories;
+pub(crate) mod overlay;
+#[cfg(feature = "suite")]
+pub(crate) mod stories;
 mod tool;
 mod words;
 
-pub use bar::{RulerBar, RulerBarOutput};
+pub use bar::{RulerBar, RulerBarOutput, ruler_readouts};
 pub use distances::box_distances;
 pub use model::{MIN_LINE, RulerLine, RulerPart, RulerReading};
 pub use overlay::{RulerOverlay, RulerOverlayStyle};

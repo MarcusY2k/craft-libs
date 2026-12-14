@@ -2,11 +2,13 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use craft_behavior::PixelSize;
+use craft_behavior::placement::Placement;
+use craft_behavior::{Monitor, MonitorKey, PixelSize};
+use craft_host::target::ShellInfo;
 use craft_imaging::raw::{Demosaic, RawDevelopSettings};
 use craft_imaging::scopes::ClippingMask;
 use craft_imaging::ui::raw_develop::{
@@ -15,13 +17,17 @@ use craft_imaging::ui::raw_develop::{
 use craft_imaging::ui::scopes::{ScopeFrame, ScopeReadout};
 use craft_imaging::ui::wide_angle::PreviewDone;
 use craft_imaging::ui::{ChannelColor, HistogramSet, ScopeChannel};
+use craft_ui::InstallSpec;
 use craft_ui::canvas::{PixelRect, RasterSource};
-use craft_ui::dialog::{DialogHost, DialogResult, FullWindowWorkspace as _, HostedWorkspace};
+use craft_ui::dialog::{DialogHost, DialogResult, FullWindowWorkspace as _, HostedWorkspace, OWN_WINDOW_MIN_SIZE};
 use craft_ui::primitives::Revision;
 use craft_ui::runtime::access::Role;
 use craft_ui::runtime::pending::Job;
+use craft_ui::testing::windows::{FakeSystem, NoWindows};
 use craft_ui::testing::{Fixture, Target, pointer, trial};
-use egui::{Color32, ColorImage, Event, Key, Modifiers, Vec2, pos2};
+use craft_ui_test_kit::windows::Windows;
+use craft_window::restore::Store;
+use egui::{Color32, ColorImage, Event, Key, Modifiers, Rect, Vec2, ViewportId, ViewportInfo, pos2};
 
 const IMAGE: [u32; 2] = [400, 200];
 
@@ -57,7 +63,7 @@ impl RasterSource for Grey {
 }
 
 /// The app's side: two pictures, a count of the develops asked for, and whether the scope gets a histogram.
-struct Source {
+pub(crate) struct Source {
     after: Grey,
     before: Grey,
     develops: AtomicUsize,
@@ -66,7 +72,7 @@ struct Source {
 
 impl Source {
     /// A source whose scope shows no frame.
-    fn new() -> Arc<Self> {
+    pub(crate) fn new() -> Arc<Self> {
         Arc::new(Source { after: Grey::new(0x80), before: Grey::new(0x40), develops: AtomicUsize::new(0), histogram: false })
     }
 
@@ -117,9 +123,9 @@ impl RawDevelopSource for Source {
     }
 }
 
-type Hosted = HostedWorkspace<RawDevelopWorkspace>;
+pub(crate) type Hosted = HostedWorkspace<RawDevelopWorkspace>;
 
-fn open(target: RawTarget) -> RawDevelopOpen {
+pub(crate) fn open(target: RawTarget) -> RawDevelopOpen {
     let items = ["IMG_0001.CR3", "IMG_0002.CR3"].into_iter().map(RawFilmItem::new).collect();
     RawDevelopOpen::new("IMG_0001.CR3", PixelSize::new(IMAGE[0], IMAGE[1]), target, RawDevelopSettings::default())
         .demosaic(Demosaic::Ahd)
@@ -127,7 +133,7 @@ fn open(target: RawTarget) -> RawDevelopOpen {
 }
 
 /// A host the fixture runs every pass; `rerun` asks the next pass to run twice inside its frame.
-fn fixture(host: &Rc<RefCell<DialogHost>>, rerun: &Rc<Cell<bool>>) -> Fixture {
+pub(crate) fn fixture(host: &Rc<RefCell<DialogHost>>, rerun: &Rc<Cell<bool>>) -> Fixture {
     let (host, rerun) = (Rc::clone(host), Rc::clone(rerun));
     let mut fixture = Fixture::new(move |ui| {
         if rerun.replace(false) {
@@ -166,10 +172,103 @@ fn nudge(fixture: &mut Fixture, name: &str) {
 }
 
 /// A click on the canvas, which takes the focus: the workspace's keys reach it only with the focus inside.
-fn focus_canvas(fixture: &mut Fixture) -> Target {
+pub(crate) fn focus_canvas(fixture: &mut Fixture) -> Target {
     let canvas = fixture.by_role(Role::CANVAS).into_iter().next().expect("the workspace shows a canvas");
     fixture.click(&canvas).idle(2);
     canvas
+}
+
+#[trial]
+fn raw_develop_remembers_its_native_window_between_open_and_filter() {
+    let store = Arc::new(Mutex::new(Store::in_memory()));
+    let context = || Windows::with(InstallSpec::new(ShellInfo::default(), Arc::new(NoWindows)).placement(store.clone()));
+    let first = context();
+    let mut host = DialogHost::new();
+    host.open(HostedWorkspace::new(RawDevelopWorkspace::new(open(RawTarget::OpenRaw)), Source::new()));
+
+    let inner_size = Vec2::new(1040.0, 760.0);
+    let outer_pos = pos2(118.0, 60.0);
+    first.child_info(ViewportInfo {
+        inner_rect: Some(Rect::from_min_size(pos2(120.0, 90.0), inner_size)),
+        outer_rect: Some(Rect::from_min_size(outer_pos, inner_size + Vec2::new(4.0, 32.0))),
+        native_pixels_per_point: Some(2.0),
+        ..ViewportInfo::default()
+    });
+    for _ in 0..3 {
+        first.frame(vec![], vec![], |ui| {
+            host.run(ui);
+        });
+    }
+    let saved = store.lock().unwrap().get("craft_imaging.raw_develop.window").expect("the Raw Develop window's placement was saved");
+    assert_eq!(saved.normal.size, <[f32; 2]>::from(inner_size));
+    assert_eq!(saved.position_px, Some([236, 120]));
+
+    // Windows can report a parked rectangle just before the minimized window stops painting.
+    let parked = Rect::from_min_size(pos2(-32000.0, -32000.0), Vec2::new(160.0, 40.0));
+    first.child_info(ViewportInfo {
+        inner_rect: Some(parked),
+        outer_rect: Some(parked),
+        native_pixels_per_point: Some(2.0),
+        minimized: Some(true),
+        ..ViewportInfo::default()
+    });
+    first.frame(vec![], vec![], |ui| {
+        host.run(ui);
+    });
+    assert_eq!(store.lock().unwrap().get("craft_imaging.raw_develop.window"), Some(saved), "minimizing keeps the normal placement");
+
+    let second = context();
+    let mut host = DialogHost::new();
+    host.open(HostedWorkspace::new(RawDevelopWorkspace::new(open(RawTarget::Filter)), Source::new()));
+    let output = second.frame(vec![], vec![], |ui| {
+        host.run(ui);
+    });
+    let (_, builder) = output.builders.iter().find(|(id, _)| *id != ViewportId::ROOT).expect("Raw Develop Filter opens a child window");
+    assert_eq!(builder.inner_size, Some(inner_size));
+    assert_eq!(builder.position, Some(outer_pos));
+}
+
+#[trial]
+fn raw_develop_window_keeps_its_size_when_the_saved_screen_is_gone() {
+    let store = Arc::new(Mutex::new(Store::in_memory()));
+    let mut saved = Placement::new([1040.0, 760.0], 2.0);
+    saved.position_px = Some([-4400, 120]);
+    saved.monitor = Some(MonitorKey::new("Disconnected", [3840, 2160]));
+    store.lock().unwrap().set("craft_imaging.raw_develop.window", &saved);
+
+    let screen = Monitor::new(MonitorKey::new("Attached", [3840, 2160]), [0, 0], [3840, 2160], 2.0);
+    let system = Arc::new(FakeSystem::new());
+    system.set_monitors(vec![screen]);
+    let windows = Windows::with(InstallSpec::new(ShellInfo::default(), system).placement(store));
+    let mut host = DialogHost::new();
+    host.open(HostedWorkspace::new(RawDevelopWorkspace::new(open(RawTarget::OpenRaw)), Source::new()));
+    let output = windows.frame(vec![], vec![], |ui| {
+        host.run(ui);
+    });
+    let (_, builder) = output.builders.iter().find(|(id, _)| *id != ViewportId::ROOT).expect("Raw Develop opens a child window");
+    assert_eq!(builder.inner_size, Some(Vec2::new(1040.0, 760.0)));
+    let pos = builder.position.expect("the recovered position is on the attached screen");
+    assert!((0.0..=880.0).contains(&pos.x) && (0.0..=320.0).contains(&pos.y), "restored position is in reach: {pos:?}");
+}
+
+/// photocraft#16595: while the window shrank each frame, the placement store saved its size, 1 pt wide at 100 %
+/// scaling. Restored, the window opens no smaller than a full-window dialog's own window may be, and the OS keeps it
+/// there.
+#[trial]
+fn raw_develop_window_saved_while_shrinking_opens_at_its_minimum() {
+    let store = Arc::new(Mutex::new(Store::in_memory()));
+    store.lock().unwrap().set("craft_imaging.raw_develop.window", &Placement::new([1.0, 500.0], 1.0));
+    let system = Arc::new(FakeSystem::new());
+    system.set_monitors(vec![Monitor::new(MonitorKey::new("Attached", [1920, 1080]), [0, 0], [1920, 1080], 1.0)]);
+    let windows = Windows::with(InstallSpec::new(ShellInfo::default(), system).placement(store));
+    let mut host = DialogHost::new();
+    host.open(HostedWorkspace::new(RawDevelopWorkspace::new(open(RawTarget::OpenRaw)), Source::new()));
+    let output = windows.frame(vec![], vec![], |ui| {
+        host.run(ui);
+    });
+    let (_, builder) = output.builders.iter().find(|(id, _)| *id != ViewportId::ROOT).expect("Raw Develop opens a child window");
+    assert_eq!(builder.inner_size, Some(Vec2::new(OWN_WINDOW_MIN_SIZE.x, 500.0)), "the saved width is raised to the minimum");
+    assert_eq!(builder.min_inner_size, Some(OWN_WINDOW_MIN_SIZE), "the OS keeps the window at least that big");
 }
 
 #[trial]
@@ -275,6 +374,52 @@ fn before_shows_the_before_picture_and_edits_nothing() {
     assert_eq!(exposure(&host), 0.0, "Before records no history step");
 }
 
+/// photocraft#23834: the Show Before button under the preview, and \, keep the before picture shown until pressed again.
+#[trial]
+fn show_before_keeps_the_before_picture_until_pressed_again() {
+    let host = Rc::new(RefCell::new(DialogHost::new()));
+    let mut fixture = fixture(&host, &Rc::new(Cell::new(false)));
+    let source = Source::new();
+    host.borrow_mut().open(HostedWorkspace::new(RawDevelopWorkspace::new(open(RawTarget::Filter)), source.clone()));
+    fixture.idle(10);
+    // Which pictures the canvas read while `act` ran and the frames after it settled: (before, after).
+    let read = |fixture: &mut Fixture, act: &dyn Fn(&mut Fixture)| {
+        let (before, after) = (source.before.reads.load(Ordering::Relaxed), source.after.reads.load(Ordering::Relaxed));
+        act(fixture);
+        fixture.idle(6);
+        (source.before.reads.load(Ordering::Relaxed) > before, source.after.reads.load(Ordering::Relaxed) > after)
+    };
+    let button = fixture.by_label("Show Before").expect("the Show Before button under the preview");
+
+    // A click is a press and a release: the before picture shows after both, where a held Before would end.
+    let click = |fixture: &mut Fixture| {
+        fixture.click(&button);
+    };
+    assert_eq!(read(&mut fixture, &click), (true, false), "a click on Show Before shows the before picture, and it stays");
+    assert!(read(&mut fixture, &click).1, "a second click shows the settings again");
+
+    focus_canvas(&mut fixture);
+    let backslash = |fixture: &mut Fixture| {
+        fixture.key(Key::Backslash, Modifiers::NONE);
+    };
+    assert_eq!(read(&mut fixture, &backslash), (true, false), "\\ shows the before picture, and it stays after the key is up");
+    let hold_y = |fixture: &mut Fixture| {
+        fixture.frame(vec![key_event(Key::Y, true)]).idle(2).frame(vec![key_event(Key::Y, false)]);
+    };
+    assert!(!read(&mut fixture, &hold_y).1, "a press and release of Y leaves Show Before on");
+    assert!(read(&mut fixture, &backslash).1, "\\ again shows the settings");
+
+    // The automation reply's `before` is the picture shown, Y's hold included; `showBefore` the toggle alone.
+    let field = |name: &str| {
+        let fields = host.borrow_mut().get_mut::<Hosted>().and_then(|hosted| hosted.workspace().json_fields(&**hosted.source()));
+        fields.and_then(|fields| fields.get(name).and_then(serde_json::Value::as_bool))
+    };
+    fixture.frame(vec![key_event(Key::Y, true)]).idle(2);
+    assert_eq!((field("before"), field("showBefore")), (Some(true), Some(false)), "Y held: the reply reports the before picture shown");
+    fixture.frame(vec![key_event(Key::Y, false)]).idle(2);
+    assert_eq!(field("before"), Some(false), "Y released: the reply reports the settings shown");
+}
+
 #[trial]
 fn a_sampler_reads_the_picture_on_show() {
     let host = Rc::new(RefCell::new(DialogHost::new()));
@@ -302,6 +447,48 @@ fn readout_shown(fixture: &Fixture) -> bool {
 fn scope_json(host: &Rc<RefCell<DialogHost>>) -> serde_json::Value {
     let fields = host.borrow_mut().get_mut::<Hosted>().and_then(|hosted| hosted.workspace().json_fields(&**hosted.source()));
     fields.and_then(|fields| fields.get("scope").cloned()).unwrap_or_default()
+}
+
+#[trial]
+fn the_docked_histogram_stays_above_the_scrolling_settings() {
+    for target in [RawTarget::Filter, RawTarget::OpenRaw] {
+        let host = Rc::new(RefCell::new(DialogHost::new()));
+        let mut fixture = fixture(&host, &Rc::new(Cell::new(false)));
+        fixture.room(Vec2::new(1100.0, 600.0));
+        host.borrow_mut().open(HostedWorkspace::new(RawDevelopWorkspace::new(open(target)), Source::with_histogram()));
+        fixture.idle(10);
+        let pane = fixture.by_label("Settings").expect("the named settings pane").rect;
+        let float = fixture.by_label("Float").expect("the docked histogram").rect;
+        let contrast_row = slider(&fixture, "Contrast").rect;
+        assert!(pane.contains_rect(float) && float.bottom() < contrast_row.top());
+        assert!(fixture.texts().iter().all(|text| text.text != "Settings"), "the pane name consumes no visible row");
+
+        // Use the Light section header, away from the sliders that can also take wheel input.
+        let light = fixture.texts().iter().find(|text| text.text == "Light").expect("the Light settings section").rect.center();
+        let before = contrast(&host);
+        fixture.frame(vec![pointer::moved(light)]).frame(vec![pointer::wheel(-160.0)]).idle(8);
+        assert!(slider(&fixture, "Contrast").rect.top() < contrast_row.top(), "the controls scroll");
+        assert_eq!(fixture.by_label("Float").expect("histogram remains available").rect, float);
+        assert_eq!(contrast(&host), before, "scrolling does not edit the settings");
+    }
+}
+
+/// photocraft#23834: the wheel or a trackpad over a slider the user just set scrolls the settings and leaves the value.
+#[trial]
+fn the_wheel_over_a_focused_slider_scrolls_the_settings_and_keeps_its_value() {
+    for turn in [pointer::wheel, pointer::trackpad] {
+        let host = Rc::new(RefCell::new(DialogHost::new()));
+        let mut fixture = fixture(&host, &Rc::new(Cell::new(false)));
+        fixture.room(Vec2::new(1100.0, 600.0));
+        host.borrow_mut().open(HostedWorkspace::new(RawDevelopWorkspace::new(open(RawTarget::Filter)), Source::new()));
+        fixture.idle(10);
+        nudge(&mut fixture, "Contrast");
+        let (set, row) = (contrast(&host), slider(&fixture, "Contrast"));
+        assert!(set > 0.0, "the click set Contrast and focused its slider");
+        fixture.frame(vec![pointer::moved(row.center())]).frame(vec![turn(-160.0)]).idle(8);
+        assert!(slider(&fixture, "Contrast").rect.top() < row.rect.top(), "the settings scroll");
+        assert_eq!(contrast(&host), set, "the slider keeps its value");
+    }
 }
 
 #[trial]
