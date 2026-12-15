@@ -115,13 +115,14 @@ impl Default for BoxConstraints {
 pub struct ShapeDragOptions {
     /// Which shape the drag draws.
     pub kind: ShapeKind,
-    /// The Rectangle's corner radius; over 0 draws four equal radii.
+    /// The Rectangle's corner radius, over 0 drawing four equal radii; for a Triangle, the radius of its three
+    /// corners.
     pub corner_radius: f64,
     /// The polygon's sides or the star's points, in [`SIDES`](crate::geometry::shape::SIDES).
     pub sides: u32,
     /// The star's inner over outer radius, in [`STAR_RATIO`](crate::geometry::shape::STAR_RATIO).
     pub star_ratio: f64,
-    /// The Line's weight, at least 1.
+    /// The Line's weight, at least 0: a weight of 0 is a line only its stroke shows.
     pub line_weight: f64,
     /// The gear's constraints for a box drag; ⇧ and ⌥ turn its Square and From Center off.
     pub constraints: BoxConstraints,
@@ -136,7 +137,7 @@ impl ShapeDragOptions {
         ShapeDragOptions { kind, ..ShapeDragOptions::default() }
     }
 
-    /// The Rectangle's corner radius.
+    /// The Rectangle's or the Triangle's corner radius.
     #[must_use]
     pub fn corner_radius(mut self, radius: f64) -> Self {
         self.corner_radius = radius;
