@@ -39,6 +39,47 @@ fn basic_reader() {
 }
 
 #[test]
+fn note_export_declares_mixed_mode_only_when_both_types_are_written() {
+    use craft_wordmodel::para::NoteKind;
+    use craft_wordmodel::{PartKind, StoryRef};
+
+    // Original synthetic RTF with one automatic note per anchor.
+    let foot = (r"\pard Foot anchor{\super\chftn}{\footnote{\super\chftn} Copper body\par}\par", "Foot anchor", NoteKind::Footnote, "Copper body");
+    let end = (r"\pard End anchor{\super\chftn}{\footnote\ftnalt{\super\chftn} Quartz body\par}\par", "End anchor", NoteKind::Endnote, "Quartz body");
+    for (notes, orphan) in [(&[foot, end][..], None), (&[foot][..], Some(PartKind::Endnote)), (&[end][..], Some(PartKind::Footnote))] {
+        let body: String = notes.iter().map(|(rtf, _, _, _)| *rtf).collect();
+        let mut doc = import(format!(r"{{\rtf1\ansi {body}}}").as_bytes()).unwrap();
+        if let Some(kind) = orphan {
+            doc.add_part(kind, Vec::new());
+        }
+        let out = export(&doc);
+        assert_eq!(out.matches(r"\fet").count(), usize::from(notes.len() == 2), "{out}");
+        if notes.len() == 2 {
+            assert!(out.contains(r"\fet2\paperw"), "{out}");
+        }
+        assert_eq!(out.matches(r"{\super\chftn}{\footnote").count(), notes.len(), "{out}");
+        assert_eq!(out.matches(r"\footnote\ftnalt").count(), notes.iter().filter(|(_, _, kind, _)| *kind == NoteKind::Endnote).count(), "{out}");
+
+        let reopened = import(out.as_bytes()).unwrap();
+        let bindings: Vec<_> = reopened
+            .body
+            .iter()
+            .filter_map(|block| {
+                let Block::Para(p) = &**block else { return None };
+                p.objects.iter().find_map(|obj| {
+                    let InlineObject::NoteRef { kind, id, .. } = obj else { return None };
+                    Some((p.plain_text(), *kind, reopened.plain_text(StoryRef::Part(*id))))
+                })
+            })
+            .collect();
+        assert_eq!(bindings.len(), notes.len(), "{out}");
+        for ((anchor, kind, text), (_, expected_anchor, expected_kind, expected_text)) in bindings.iter().zip(notes) {
+            assert_eq!((anchor.trim(), kind, text.trim()), (*expected_anchor, expected_kind, *expected_text), "{out}");
+        }
+    }
+}
+
+#[test]
 fn rtl_paragraphs_read_and_write_their_direction() {
     // Word writes an RTL paragraph as `\rtlpar` (`\ltrpar` for LTR); reading it keeps the
     // direction as w:bidi on the document paragraph, and export writes it back.
@@ -1119,6 +1160,29 @@ fn paragraph_formatting_change_round_trips() {
     assert_eq!(change.old.align, Some(Align::Right));
 }
 
+/// A tracked paragraph formatting change keeps the old formatting's widow control: a paragraph
+/// that had it off keeps it off when the change is rejected, rather than the writer putting
+/// `\widctlpar` in `\oldpprops` and turning it on.
+#[test]
+fn old_paragraph_formatting_keeps_its_widow_control() {
+    use craft_wordmodel::props::{CharProps, ParaProps, PropChange};
+    use craft_wordmodel::{Align, Revision, RevisionKind};
+    // Bob centred a paragraph whose widow control was off before and after.
+    let mut p = craft_wordmodel::Paragraph::with_text("Centred", CharProps::default());
+    p.props.align = Some(Align::Center);
+    p.props.widow_control = Some(false);
+    p.props.fmt_change = PropChange::boxed(0, ParaProps { align: Some(Align::Right), widow_control: Some(false), ..Default::default() });
+    let doc = doc_with(vec![p], vec![Revision::new(RevisionKind::Format, "Bob", "2025-01-02T08:05:00Z")]);
+    let rtf = export(&doc);
+    assert!(rtf.contains("{\\*\\oldpprops"), "{rtf}");
+    let back = import(rtf.as_bytes()).unwrap();
+    let p = doc_paras(&back)[0];
+    assert_eq!(p.props.widow_control, Some(false), "the paragraph keeps widow control off");
+    let change = p.props.fmt_change.as_deref().expect("paragraph formatting change read back");
+    assert_eq!(change.old.widow_control, Some(false), "the old formatting keeps widow control off");
+    assert_eq!(change.old.formatting().widow_control, Some(false), "Reject does not turn it on");
+}
+
 #[test]
 fn paragraph_mark_revisions_round_trip() {
     use craft_wordmodel::props::CharProps;
@@ -1403,6 +1467,7 @@ fn old_formatting_in_a_code_paragraph_has_the_code_font() {
     p.push_text("x", &Fmt { font: Some("Arial".into()), fmt_change: Some(Box::new(FmtChange { mark, old: Fmt::default() })), ..Default::default() });
     let mut w = Writer {
         marks: Vec::new(),
+        notes_written: [false; 2],
         t: Tables::new("Aptos".into()),
         lists: Vec::new(),
         authors: None,
@@ -1433,6 +1498,7 @@ fn many_distinct_fonts_colours_and_authors_take_constant_steps_each() {
     }
     let mut w = Writer {
         marks: Vec::new(),
+        notes_written: [false; 2],
         t: Tables::new("Aptos".into()),
         lists: Vec::new(),
         authors: None,
@@ -1983,6 +2049,35 @@ fn column_break_import() {
 }
 
 #[test]
+fn variable_columns_ignore_invalid_indexes_and_story_local_words() {
+    let rtf = br"{\rtf1\ansi
+\sectd\cols2\colsx600\linebetcol\colno1\colw3000\colsr720\colno46\colw500\colsr500\colno2\colw5640
+{\header \colno1\colw9000\colsr50 Head\par}
+{\footer \colno2\colw8000 Foot\par}
+First\column Second\sect
+\sectd\sbknone\cols2\colsx720 Equal left\column Equal right\par}";
+    let imported = import(rtf).unwrap();
+    let sections = imported.sections();
+    assert_eq!(sections.len(), 2);
+    assert!(sections[0].1.headers.default.is_some() && sections[0].1.footers.default.is_some());
+    let written = export(&imported);
+    assert!(written.contains("\\colno1\\colw3000\\colsr720\\colno2\\colw5640\\colsr0"), "{written}");
+    assert_eq!(written.matches("\\colno").count(), 2);
+
+    for doc in [imported, import(written.as_bytes()).unwrap()] {
+        let sections = doc.sections();
+        assert_eq!(sections.len(), 2);
+        let first = sections[0].1;
+        assert_eq!(first.columns.widths, [(150.0, 36.0), (282.0, 0.0)]);
+        assert_eq!((first.columns.count, first.columns.space, first.columns.separator), (2, 30.0, true));
+        let second = sections[1].1;
+        assert!(second.columns.widths.is_empty());
+        assert_eq!((second.columns.count, second.columns.space, second.columns.separator), (2, 36.0, false));
+        assert_eq!(second.start, craft_wordmodel::section::SectionStart::Continuous);
+    }
+}
+
+#[test]
 fn hyperlink_field_targets() {
     assert_eq!(hyperlink(r#"HYPERLINK "http://example.com" \l "heading""#), Some("http://example.com#heading".into()));
     assert_eq!(hyperlink(r#"HYPERLINK \l "heading""#), Some("#heading".into()));
@@ -2181,6 +2276,132 @@ fn the_generator_names_the_writing_application() {
     assert_eq!(texts(&back), ["Normal:Hello"]);
 }
 
+/// The list paragraphs of `rtf`: their text and list info.
+fn list_paras(rtf: &[u8]) -> Vec<(String, ListInfo)> {
+    let f = parse(rtf).unwrap();
+    f.blocks
+        .iter()
+        .filter_map(|b| match b {
+            FBlock::Para(p) => p.list.map(|li| (p.text(), li)),
+            FBlock::Table(_) => None,
+        })
+        .collect()
+}
+
+/// #2085: each RTF list level keeps its number format, the number of its first item and its level
+/// text: c), d) from a lower-letter level starting at 3, (i) from a lower-roman level in
+/// parentheses, 7. from a decimal level starting at 7.
+#[test]
+fn list_levels_keep_their_number_format_start_and_level_text() {
+    use craft_wordmodel::section::NumFormat;
+    let rtf = br#"{\rtf1\ansi
+{\*\listtable
+{\list\listtemplateid1{\listlevel\levelnfc4\levelnfcn4\levelstartat3{\leveltext\'02\'00);}{\levelnumbers\'01;}}\listid1}
+{\list\listtemplateid2{\listlevel\levelnfc2\levelnfcn2\levelstartat1{\leveltext\'03(\'00);}{\levelnumbers\'02;}}\listid2}
+{\list\listtemplateid3{\listlevel\levelnfc0\levelnfcn0\levelstartat7{\leveltext\'02\'00.;}{\levelnumbers\'01;}}\listid3}
+}
+{\*\listoverridetable{\listoverride\listid1\listoverridecount0\ls1}{\listoverride\listid2\listoverridecount0\ls2}{\listoverride\listid3\listoverridecount0\ls3}}
+\pard\ls1\ilvl0 letter from c\par
+\pard\ls1\ilvl0 next letter\par
+\pard\plain plain\par
+\pard\ls2\ilvl0 roman in parens\par
+\pard\plain plain\par
+\pard\ls3\ilvl0 decimal from 7\par
+}"#;
+    let got: Vec<(String, u32, Option<model::Label>)> = list_paras(rtf).into_iter().map(|(t, li)| (t, li.start, li.label)).collect();
+    let label = |f, t| Some(model::Label::of_level(f, t));
+    assert_eq!(
+        got,
+        [
+            ("letter from c".to_owned(), 3, label(NumFormat::LowerLetter, "%1)")),
+            ("next letter".to_owned(), 3, label(NumFormat::LowerLetter, "%1)")),
+            ("roman in parens".to_owned(), 1, label(NumFormat::LowerRoman, "(%1)")),
+            ("decimal from 7".to_owned(), 7, label(NumFormat::Decimal, "%1.")),
+        ]
+    );
+    let shown: Vec<String> = got.iter().filter_map(|(_, _, l)| l.map(|l| l.text(0))).collect();
+    assert_eq!(shown, ["%1)", "%1)", "(%1)", "%1."]);
+}
+
+/// A list's deeper levels keep theirs too: a level showing the numbers above it (`%1.%2.`), an
+/// upper-letter level starting at B, and a bullet level whose bullet is a `\u` character.
+#[test]
+fn deeper_list_levels_keep_their_own_format_start_and_text() {
+    use craft_wordmodel::section::NumFormat;
+    let rtf = br#"{\rtf1\ansi
+{\*\listtable
+{\list\listtemplateid9
+{\listlevel\levelnfc0\levelnfcn0\levelstartat1{\leveltext\'02\'00.;}{\levelnumbers\'01;}}
+{\listlevel\levelnfc0\levelnfcn0\levelstartat1{\leveltext\'04\'00.\'01.;}{\levelnumbers\'01\'03;}}
+{\listlevel\levelnfc3\levelnfcn3\levelstartat2{\leveltext\'02\'02);}{\levelnumbers\'01;}}
+{\listlevel\levelnfc23\levelnfcn23\levelstartat1{\leveltext\'01\u8226 ?;}{\levelnumbers;}}
+\listid9}}
+{\*\listoverridetable{\listoverride\listid9\listoverridecount0\ls1}}
+\pard\ls1\ilvl0 one\par
+\pard\ls1\ilvl1 one one\par
+\pard\ls1\ilvl2 letter\par
+\pard\ls1\ilvl3 bullet\par
+}"#;
+    let got: Vec<(String, bool, u8, u32, Option<model::Label>)> =
+        list_paras(rtf).into_iter().map(|(t, li)| (t, li.ordered, li.level, li.start, li.label)).collect();
+    let label = |f, t| Some(model::Label::of_level(f, t));
+    assert_eq!(
+        got,
+        [
+            ("one".to_owned(), true, 0, 1, label(NumFormat::Decimal, "%1.")),
+            ("one one".to_owned(), true, 1, 1, label(NumFormat::Decimal, "%1.%2.")),
+            ("letter".to_owned(), true, 2, 2, label(NumFormat::UpperLetter, "%3)")),
+            ("bullet".to_owned(), false, 3, 1, Some(model::Label::bulleted(Some('•')))),
+        ]
+    );
+}
+
+/// A list table without level text or start numbers reads as it always did: numbered or not,
+/// starting at 1, with no label of its own; a paragraph of an unknown list is unnumbered.
+#[test]
+fn a_list_level_without_level_text_or_start_keeps_its_old_reading() {
+    let rtf = br#"{\rtf1\ansi
+{\*\listtable{\list\listtemplateid1{\listlevel\levelnfc0}{\listlevel\levelnfc23}\listid1}}
+{\*\listoverridetable{\listoverride\listid1\listoverridecount0\ls1}}
+\pard\ls1\ilvl0 numbered\par
+\pard\ls1\ilvl1 bulleted\par
+\pard\ls2\ilvl0 unknown list\par
+}"#;
+    let got = list_paras(rtf);
+    assert_eq!(
+        got,
+        [
+            ("numbered".to_owned(), ListInfo { ordered: true, level: 0, start: 1, ..Default::default() }),
+            ("bulleted".to_owned(), ListInfo { ordered: false, level: 1, start: 1, ..Default::default() }),
+            ("unknown list".to_owned(), ListInfo { ordered: false, level: 0, start: 1, ..Default::default() }),
+        ]
+    );
+}
+
+/// Hostile list tables read without a panic and within bounds: a level text whose length runs
+/// past its characters, a length of 255 with a long text, out-of-range start numbers and number
+/// format codes, and a level text outside any level.
+#[test]
+fn hostile_list_levels_read_within_bounds() {
+    let long = "x".repeat(10_000);
+    let rtf = format!(
+        r#"{{\rtf1\ansi
+{{\*\listtable{{\list{{\leveltext\'05\'00;}}{{\listlevel\levelnfc9999\levelstartat-5{{\leveltext\'09\'00);}}}}{{\listlevel\levelnfc-3\levelstartat2147483647{{\leveltext\'ff{long};}}}}\listid1}}}}
+{{\*\listoverridetable{{\listoverride\listid1\listoverridecount0\ls1}}}}
+\pard\ls1\ilvl0 a\par
+\pard\ls1\ilvl1 b\par
+}}"#
+    );
+    let got = list_paras(rtf.as_bytes());
+    assert_eq!(got.len(), 2);
+    let (a, b) = (&got[0].1, &got[1].1);
+    assert_eq!((a.ordered, a.start), (true, 0), "a start below 0 is held to 0");
+    assert_eq!(a.label.map(|l| l.text(0)), Some("%1)".to_owned()), "a length past the text takes what is there");
+    assert_eq!(b.start, 32_767, "a start past Word's range is held to it");
+    let text = b.label.map(|l| l.text(1)).unwrap_or_default();
+    assert!(text.chars().count() <= 255, "the level text is at most its length: {}", text.chars().count());
+}
+
 /// Original RTF: only the previous paragraph properties carry spacing and borders.
 fn prior_layout_document(words: &str) -> Document {
     let rtf = format!(
@@ -2343,4 +2564,68 @@ fn bare_up_and_dn_default_to_three_points() {
     assert_eq!(props("Raised").position, Some(3.0), "{:?}", props("Raised"));
     assert_eq!(props("Dropped").position, Some(-3.0), "{:?}", props("Dropped"));
     assert_eq!(props("Flat").position, None, "{:?}", props("Flat"));
+}
+
+/// Widow control is off unless the file asks for it: `\widowctrl` or `\widctlpar` turn it on
+/// and `\nowidctlpar` turns it back off, instead of every paragraph importing as on (#7098).
+#[test]
+fn widow_control_follows_the_widow_words() {
+    let d = import(br"{\rtf1\ansi\pard\sl-240 Two lines\line here\par}").unwrap();
+    assert_eq!(d.body[0].as_para().unwrap().props.widow_control, Some(false), "off without the words");
+    let on = import(br"{\rtf1\ansi\widowctrl\pard\sl-240 Two lines\line here\par}").unwrap();
+    assert_eq!(on.body[0].as_para().unwrap().props.widow_control, Some(true), "\\widowctrl turns it on");
+    let on2 = import(br"{\rtf1\ansi\pard\widctlpar\sl-240 Two lines\line here\par}").unwrap();
+    assert_eq!(on2.body[0].as_para().unwrap().props.widow_control, Some(true), "\\widctlpar turns it on");
+    let off = import(br"{\rtf1\ansi\widowctrl\pard\widctlpar\nowidctlpar\sl-240 Two lines\line here\par}").unwrap();
+    assert_eq!(off.body[0].as_para().unwrap().props.widow_control, Some(false), "\\nowidctlpar turns it off");
+}
+
+/// A style definition's `\widctlpar`/`\nowidctlpar` carry the setting: a paragraph of the style
+/// keeps it, a direct word on the paragraph wins, and a style without them falls to the
+/// document default.
+#[test]
+fn widow_control_in_a_style_definition_is_read() {
+    let d = import(
+        br"{\rtf1\ansi{\stylesheet{\s1\widctlpar Custom;}{\s0 Default;}}\pard\s1 Styled\par\pard\s0 Plain\par\pard\s1\nowidctlpar Overridden\par}",
+    )
+    .unwrap();
+    let paras: Vec<_> = d.body.iter().filter_map(|b| b.as_para()).collect();
+    assert_eq!(paras[0].props.widow_control, Some(true), "the style's \\widctlpar carries");
+    assert_eq!(paras[1].props.widow_control, Some(false), "a style without the words falls to the document default");
+    assert_eq!(paras[2].props.widow_control, Some(false), "the paragraph's own \\nowidctlpar wins over the style");
+}
+
+/// Our own writer keeps widow control: paragraphs that have it (the model default) and those
+/// that have it off both come back as they were written, not all off.
+#[test]
+fn widow_control_survives_export_and_import() {
+    use craft_wordmodel::props::CharProps;
+    let on = craft_wordmodel::Paragraph::with_text("Default", CharProps::default());
+    let mut off = craft_wordmodel::Paragraph::with_text("Off", CharProps::default());
+    off.props.widow_control = Some(false);
+    let mut explicit = craft_wordmodel::Paragraph::with_text("Explicit", CharProps::default());
+    explicit.props.widow_control = Some(true);
+    let doc = doc_with(vec![on, off, explicit], Vec::new());
+    let back = import(export(&doc).as_bytes()).unwrap();
+    let got: Vec<_> = doc_paras(&back).iter().map(|p| (p.text.clone(), p.props.widow_control)).collect();
+    assert_eq!(got, [("Default".to_string(), Some(true)), ("Off".to_string(), Some(false)), ("Explicit".to_string(), Some(true))]);
+}
+
+/// A footnote's paragraphs keep widow control off through export and import like the body's: the
+/// writer does not turn it on for them.
+#[test]
+fn widow_control_off_survives_in_a_footnote() {
+    let d = import(br"{\rtf1\ansi\pard Body{\super\chftn}{\footnote \pard\plain Note text\par}\par}").unwrap();
+    let note_widow = |d: &Document| {
+        let part =
+            d.parts.values().find(|p| p.blocks.iter().any(|b| matches!(&**b, craft_wordmodel::Block::Para(q) if q.text.contains("Note text"))));
+        part.and_then(|p| p.blocks.iter().find_map(|b| b.as_para().map(|q| q.props.widow_control)))
+    };
+    assert_eq!(doc_paras(&d)[0].props.widow_control, Some(false), "the body starts off");
+    assert_eq!(note_widow(&d), Some(Some(false)), "the note starts off");
+    let rtf = export(&d);
+    assert!(!rtf.contains("\\widctlpar"), "{rtf}");
+    let back = import(rtf.as_bytes()).unwrap();
+    assert_eq!(doc_paras(&back)[0].props.widow_control, Some(false));
+    assert_eq!(note_widow(&back), Some(Some(false)), "the note stays off");
 }
