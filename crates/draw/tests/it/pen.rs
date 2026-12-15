@@ -2,7 +2,7 @@
 //! node, driven through `ToolFixture`.
 
 use craft_behavior::geometry::{SnapKind, SnapOptions, SnapTarget, SnapTargets};
-use craft_behavior::kurbo::{CubicBez, Line, ParamCurveNearest as _, Point};
+use craft_behavior::kurbo::{CubicBez, Line, ParamCurveNearest as _, Point, Vec2 as DocVec};
 use craft_behavior::{Axis, CanvasView, EditEvent};
 use craft_draw::ui::pen::{EditSubpath, Knot, PathOptionsSettings, PenDraft, PenEnd, PenEvent, PenMode, PenShape, PenTool};
 use craft_ui::canvas::Snap;
@@ -140,6 +140,58 @@ impl Pen {
         }
         pen
     }
+}
+
+#[trial]
+fn pen_arrows_nudge_the_last_anchor_and_handles_inside_the_drawing_gesture() {
+    let mut p = pen_with(PenTool::new(), |room| CanvasView::new(room, MIDDLE, 2.0));
+    p.click_doc(100.0, 100.0);
+    p.click_doc(140.0, 100.0);
+    let (from, to) = (p.at(180.0, 140.0), p.at(205.0, 145.0));
+    p.drag(from, to, Modifiers::NONE);
+    let before = p.draft();
+    let knot = before.knots[2];
+    assert_ne!(knot.anchor, knot.out_ctrl, "the last anchor has a handle");
+    let events = p.log.len();
+    p.fixture.fixture().key(egui::Key::ArrowRight, Modifiers::NONE);
+    p.fixture.fixture().key(egui::Key::ArrowUp, Modifiers::SHIFT);
+    p.sync();
+    let moved = p.draft();
+    let last = moved.knots[2];
+    assert_eq!(&moved.knots[..2], &before.knots[..2]);
+    assert_eq!(last.anchor - knot.anchor, DocVec::new(1.0, -10.0));
+    assert_eq!(last.in_ctrl - last.anchor, knot.in_ctrl - knot.anchor);
+    assert_eq!(last.out_ctrl - last.anchor, knot.out_ctrl - knot.anchor);
+    assert_eq!(last.smooth, knot.smooth);
+    assert!(!moved.closed);
+    assert!(matches!(p.kinds()[events..], ["update", "update"]));
+
+    p.fixture.fixture().key(egui::Key::Enter, Modifiers::NONE);
+    p.sync();
+    assert_eq!(p.filed().as_ref(), Some(&moved));
+    assert_eq!(p.kinds().into_iter().filter(|kind| *kind == "commit").count(), 1);
+}
+
+#[trial]
+fn pen_arrows_leave_empty_foreign_and_pressed_drafts_alone() {
+    let mut p = pen();
+    p.fixture.fixture().key(egui::Key::ArrowLeft, Modifiers::NONE);
+    p.sync();
+    assert!(p.log.is_empty());
+
+    let from = p.at(100.0, 100.0);
+    p.press(from, Modifiers::NONE);
+    let held = p.draft();
+    p.fixture.fixture().key(egui::Key::ArrowLeft, Modifiers::NONE);
+    p.sync();
+    assert_eq!(p.draft(), held);
+    p.release(from, Modifiers::NONE);
+
+    let draft = p.draft();
+    p.fixture.tool_mut().draft(Some(PenDraft::Foreign(&draft)));
+    p.fixture.fixture().key(egui::Key::ArrowLeft, Modifiers::NONE);
+    p.sync();
+    assert_eq!(p.draft(), draft);
 }
 
 #[trial]
@@ -1558,4 +1610,35 @@ fn alt_over_a_handle_end_shows_the_convert_point_cursor() {
     assert_ne!(icon_at(260.0, 150.0, Modifiers::NONE), convert, "no ⌥: the pen");
     assert_ne!(icon_at(260.0, 150.0, Modifiers::ALT | Modifiers::COMMAND), convert, "⌥⌘: the Pen takes no ⌘ press");
     assert_ne!(icon_at(320.0, 250.0, Modifiers::ALT), convert, "⌥ over empty canvas: the pen");
+}
+
+/// Whether a line or mesh the next frame paints passes within a point of `at`.
+fn painted_through(pen: &mut Pen, at: Pos2) -> bool {
+    let near = |a: Pos2, b: Pos2| {
+        let ab = b - a;
+        let t = if ab.length_sq() > 0.0 { ((at - a).dot(ab) / ab.length_sq()).clamp(0.0, 1.0) } else { 0.0 };
+        (a + ab * t).distance(at) <= 1.0
+    };
+    pen.fixture.fixture().frame_shapes().iter().any(|shape| match shape {
+        egui::Shape::Path(path) => path.points.windows(2).any(|pair| near(pair[0], pair[1])),
+        egui::Shape::LineSegment { points, .. } => near(points[0], points[1]),
+        egui::Shape::Mesh(mesh) => mesh.indices.chunks(3).any(|tri| {
+            let corner = |i: u32| mesh.vertices[i as usize].pos;
+            tri.len() == 3 && egui::Rect::from_points(&[corner(tri[0]), corner(tri[1]), corner(tri[2])]).expand(1.0).contains(at)
+        }),
+        _ => false,
+    })
+}
+
+/// A draft that takes no press is left for the host's path overlay to draw: the host passes it to the overlay, which
+/// edits it ([`PathMode`](craft_draw::ui::pen::PathMode)), and a drag there drew the edited path beside the Pen's
+/// unchanged copy, so the path showed twice until the release. While sensing, the Pen draws its draft.
+#[trial]
+fn a_draft_that_takes_no_press_is_drawn_by_the_overlay_alone() {
+    let mut pen = Pen::three();
+    let middle = pen.at(110.0, 60.0);
+    assert!(painted_through(&mut pen, middle), "the pen draws the draft it is drawing");
+    pen.fixture.tool_mut().sensing(false);
+    assert!(!painted_through(&mut pen, middle), "a draft that takes no press is not drawn by the pen");
+    assert_eq!(pen.draft().knots.len(), 3, "and stays open");
 }
