@@ -222,8 +222,17 @@ pub fn stretches_at(a: &PathData, b: &PathData, at: Point, radius: f64, tol: f64
     if !searchable(a, b, at) {
         return None;
     }
-    let (near_a, near_b) = (segments_near(a, at, radius), segments_near(b, at, radius));
-    let index: BTreeMap<usize, ByX> = near_b.iter().filter_map(|&(_, si, _)| Some((si, ByX::new(b.subpaths.get(si)?)))).collect();
+    let near_a = segments_near(a, at, radius);
+    if near_a.is_empty() {
+        return None;
+    }
+    let near_b = segments_near(b, at, radius);
+    let mut index = BTreeMap::new();
+    for &(_, si, _) in &near_b {
+        if let Some(sp) = b.subpaths.get(si) {
+            index.entry(si).or_insert_with(|| ByX::new(sp));
+        }
+    }
     let mut pairs: Vec<_> = near_a.iter().flat_map(|&(da, sa, ga)| near_b.iter().map(move |&(db, sb, gb)| (da + db, (sa, ga), (sb, gb)))).collect();
     pairs.sort_by(|x, y| x.0.total_cmp(&y.0));
     pairs.into_iter().find_map(|(_, (sa, ga), (sb, gb))| {
@@ -413,6 +422,30 @@ fn splice(sp: &SubPath, st: Stretch, chain: &[CubicBez]) -> Option<SubPath> {
     let start = start.min(out.len());
     out.rotate_right(start);
     Some(SubPath::new(out, sp.closed))
+}
+
+/// Map an anchor kept by the stretch splice, including its two endpoints. An anchor inside the
+/// stretch is the one new anchor inside it at the same point, if any.
+pub fn merged_anchor(old: &SubPath, new: &SubPath, st: Stretch, anchor: usize) -> Option<usize> {
+    let before = old.anchors.len();
+    let after = new.anchors.len();
+    if anchor >= before || after == 0 {
+        return None;
+    }
+    let start = st.start.min(before);
+    let offset = (anchor + before - start) % before;
+    let replacement = after.checked_add(st.segments)?.checked_sub(before)?;
+    let offset = if offset == 0 {
+        0
+    } else if offset >= st.segments {
+        offset - st.segments + replacement
+    } else {
+        let p = old.anchors.get(anchor)?.p;
+        let at = |k: &usize| new.anchors.get((k + start.min(after)) % after).is_some_and(|a| a.p.distance(p) <= 1e-6);
+        let mut same = (1..replacement.min(after)).filter(at);
+        same.next().filter(|_| same.next().is_none())?
+    };
+    Some((offset + start.min(after)) % after)
 }
 
 /// Where a side of an end is now.
