@@ -95,6 +95,25 @@ fn button(rig: &Rig) -> craft_ui::testing::Target {
     rig.fixture.by_role(Role::BUTTON).into_iter().next().expect("the flyout button shows")
 }
 
+/// Opting in to double-clicks must not give a single tool the drag gesture of a group.
+#[trial]
+fn a_first_drag_off_an_opted_in_one_tool_slot_keeps_the_flyout_closed() {
+    use craft_ui::contract::Tracked;
+    use craft_ui::rails::{LastUsed, ToolRail, ToolSlot};
+    let slots = Tracked::new(vec![ToolSlot::new(0, tools(&[CUT]))]);
+    let last = Tracked::new(LastUsed::default());
+    let mut fixture = Fixture::new(move |ui| {
+        let _ = ToolRail::new("Tools", &slots, &CUT, &last).double_click_flyouts().show_rail(ui, |_, _| {});
+    });
+    fixture.room(Vec2::new(500.0, 600.0)).settle();
+    let slot = fixture.by_label("Cut").expect("the one-tool slot");
+    let away = Vec2::new(slot.rect.width() * 1.5, 0.0);
+    fixture.drag_hold_at(slot.center(), away).idle(2);
+    assert!(fixture.by_role(Role::MENU).is_empty(), "the first drag cannot open the single row");
+    fixture.release_at(slot.center() + away).idle(2);
+    assert!(fixture.by_role(Role::MENU).is_empty());
+}
+
 /// A double-click opens a slot's flyout only when the rail opts in, also when its first click selected the tool, and a
 /// one-tool slot shows a one-row flyout; a single click opens nothing.
 #[trial]

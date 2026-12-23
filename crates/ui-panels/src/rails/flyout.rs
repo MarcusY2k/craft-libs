@@ -507,7 +507,8 @@ impl<T: Value + 'static> Component for FlyoutButton<'_, T> {
             };
             // A reveal of another tool than the shown one opens the flyout on its row; it selects nothing.
             let reveal = self.reveal_row.is_some_and(|at| at != shown_at);
-            if (away || reveal || double_open) && !menu.is_open(cx) {
+            // One-tool slots opt in to double-click only, never ordinary drag or reveal.
+            if (double_open || (self.has_flyout() && (away || reveal))) && !menu.is_open(cx) {
                 menu.open(cx);
             }
             open = menu.is_open(cx);
