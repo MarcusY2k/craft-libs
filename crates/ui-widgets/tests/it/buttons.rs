@@ -344,6 +344,59 @@ impl HoverTrial {
     }
 }
 
+/// An icon button whose work starts under the focus keeps its box and the focus, and takes no press until the work ends.
+#[trial]
+fn a_loading_icon_button_keeps_its_box_and_the_focus_and_takes_no_press() {
+    let (loading, presses) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(0)));
+    let (state, count) = (Rc::clone(&loading), Rc::clone(&presses));
+    let mut fixture = Fixture::new(move |ui| {
+        if IconButton::new(IconId::new("refresh")).label("Refresh").loading(state.get()).show(ui).clicked() {
+            count.set(count.get() + 1);
+        }
+    });
+    fixture.settle();
+    let press = |fixture: &mut Fixture| {
+        fixture.key(Key::Space, Modifiers::NONE).settle();
+        let button = fixture.by_label("Refresh").expect("the button keeps its name");
+        fixture.click(&button).settle();
+        button.rect
+    };
+    fixture.key(Key::Tab, Modifiers::NONE).settle();
+    let focused = |fixture: &Fixture| fixture.tree().name_of(craft_ui::testing::access::focused_key(fixture.tree())).map(str::to_owned);
+    assert_eq!(focused(&fixture).as_deref(), Some("Refresh"));
+    let idle = press(&mut fixture);
+    assert_eq!(presses.replace(0), 2, "the Space bar and a click");
+    loading.set(true);
+    fixture.idle(2).settle();
+    assert_eq!(focused(&fixture).as_deref(), Some("Refresh"), "the keyboard keeps its place");
+    assert_eq!(press(&mut fixture), idle, "the spinner stands in the glyph's box");
+    assert_eq!(presses.get(), 0, "the work already runs");
+    loading.set(false);
+    fixture.idle(2).settle();
+    let button = fixture.by_label("Refresh").expect("the button");
+    fixture.click(&button).settle();
+    assert_eq!(presses.get(), 1, "it answers again after");
+}
+
+/// The spinner stands where the glyph stood, before the arrow of a button that shows one beside it.
+#[trial]
+fn the_spinner_of_a_loading_menu_button_leaves_its_arrow_free() {
+    use craft_ui::buttons::PopupMark;
+    let at = Rc::new(Cell::new(Id::NULL));
+    let id = Rc::clone(&at);
+    let mut fixture = Fixture::new(move |ui| {
+        let button = IconButton::new(IconId::new("refresh")).label("Refresh").popup(PopupKind::Menu).popup_mark(PopupMark::Beside);
+        id.set(button.loading(true).show(ui).response.id);
+    });
+    fixture.settle();
+    let spinner = fixture.part_rect(at.get(), PartKey::new("spinner")).expect("the spinner's part");
+    let shapes = fixture.frame_shapes();
+    let drawn = shapes.iter().filter(|shape| !matches!(shape, egui::Shape::Rect(_) | egui::Shape::Noop)).map(egui::Shape::visual_bounding_rect);
+    let arrow = drawn.filter(|bounds| bounds.is_positive()).max_by(|a, b| a.center().x.total_cmp(&b.center().x)).expect("the arrow");
+    assert!(arrow.width() < spinner.width(), "{arrow:?} is the arrow, not the spinner {spinner:?}");
+    assert!(spinner.right() <= arrow.left() + 1.0, "{spinner:?} and {arrow:?}");
+}
+
 /// Only the previous hover and click state survives a pass. A one-pass report needs no separate slot per button.
 #[trial]
 fn a_button_reports_hover_without_storing_the_report_between_passes() {
@@ -593,6 +646,30 @@ fn a_stacked_buttons_corners_stay_tighter_than_a_capsules() {
     assert!(corner(tile) < corner(inline), "a stacked split button's corners are tighter than the capsule's");
 }
 
+/// A filled split button shows a line between its parts whatever its look draws round it; a flat one shows none.
+#[trial]
+fn a_filled_split_button_shows_the_line_between_its_parts() {
+    let lines = |variant: Variant| {
+        let mut fixture = Fixture::new(move |ui| {
+            let filled = |overrides: &mut craft_ui::runtime::env::Overrides| {
+                overrides.values.set(PushButtonLook::Filled);
+            };
+            with_env(ui, filled, |ui| {
+                let _ = SplitButton::new("Paste", &[Entry::new(1_usize, "Keep text only")]).variant(variant).show(ui);
+            });
+        });
+        fixture.settle();
+        let button = fixture.by_label("Paste").expect("the button").rect;
+        let shapes = fixture.frame_shapes();
+        let seen = |line: &[egui::Pos2; 2], stroke: &egui::Stroke| {
+            line[0].x == line[1].x && line[0].x > button.left() && stroke.width > 0.0 && stroke.color.a() > 0
+        };
+        shapes.iter().filter(|shape| matches!(shape, egui::Shape::LineSegment { points, stroke } if seen(points, stroke))).count()
+    };
+    assert!(lines(Variant::PRIMARY) > 0, "on the accent fill");
+    assert_eq!(lines(Variant::GHOST), 0, "a flat button has no line");
+}
+
 /// A round icon button's surface is a circle on its square: its corner reaches half its side, where a square one keeps
 /// tighter control corners.
 #[trial]
@@ -609,6 +686,77 @@ fn a_round_icon_buttons_surface_is_a_circle_on_its_square() {
     let (square, _) = corner(IconButtonShape::Square);
     assert!(round >= side / 2.0 - 0.5, "a round button's corner reaches half its side: {round} against {side}");
     assert!(square < round, "a square button keeps tighter corners: {square} against {round}");
+}
+
+/// An icon button aligned to an edge of a wide rect paints its glyph, or its spinner while it loads, with a popup's mark
+/// and a marked command's dot in the square at that edge, in both reading directions; one with no alignment keeps its
+/// glyph at the middle.
+#[trial]
+fn an_aligned_icon_button_keeps_its_glyph_and_marker_in_the_end_square() {
+    use craft_ui::buttons::PopupMark;
+    use craft_ui::primitives::HAlign;
+    use craft_ui::runtime::env::Direction;
+
+    for direction in [Direction::Ltr, Direction::Rtl] {
+        let painted = |align: HAlign, loading: bool, mark: Option<PopupMark>| {
+            let mut fixture = Fixture::new(move |ui| {
+                let at = Rect::from_min_size(ui.max_rect().min, vec2(200.0, 24.0));
+                let button = IconButton::command(IconId::new("list"), CommandRef::new("trial.open")).label("Open").align(align).loading(loading);
+                let button = if let Some(mark) = mark { button.popup(PopupKind::Menu).popup_mark(mark) } else { button };
+                button.show_at(ui, at);
+            });
+            fixture.command_state(CommandRef::new("trial.open"), CommandState::new().marked(true));
+            fixture.direction(direction).room(vec2(300.0, 100.0)).settle();
+            let button = fixture.by_label("Open").expect("the button").rect;
+            let shapes = fixture.frame_shapes();
+            assert!(shapes.iter().any(|shape| matches!(shape, egui::Shape::Circle(_))), "the marker paints");
+            let bounds = shapes.iter().map(egui::Shape::visual_bounding_rect).filter(|rect| rect.is_positive()).reduce(|all, rect| all.union(rect));
+            (button, bounds.expect("the glyph paints"))
+        };
+        let plain = [(false, None), (true, None), (false, Some(PopupMark::Menu)), (false, Some(PopupMark::ToolGroup))];
+        for (align, (loading, mark)) in [HAlign::Start, HAlign::End].into_iter().flat_map(|align| plain.map(|with| (align, with))) {
+            let (button, glyph) = painted(align, loading, mark);
+            let from = if direction.is_rtl() == (align == HAlign::End) { button.left() } else { button.right() - button.height() };
+            let square = Rect::from_min_size(pos2(from, button.top()), Vec2::splat(button.height()));
+            assert!(
+                square.expand(0.5).contains_rect(glyph),
+                "{direction:?} {align:?}, loading {loading}, {mark:?}: the glyph and marks {glyph:?} sit in the square {square:?}"
+            );
+        }
+        let (button, glyph) = painted(HAlign::Center, false, None);
+        assert!((glyph.center().x - button.center().x).abs() < button.height() / 2.0, "unaligned, {glyph:?} is at the middle of {button:?}");
+    }
+}
+
+/// A glyph-shaped icon button at the end of a line ends where its glyph does, at the line's edge, is as high as a square
+/// one and draws no fill under the pointer unless it is on. Over a picture it keeps the square with its scrim.
+#[trial]
+fn a_glyph_icon_button_is_as_wide_as_its_glyph_and_draws_no_fill() {
+    use craft_ui::buttons::IconButtonShape;
+    let shown = |shape: IconButtonShape, variant: Option<Variant>, on: bool| {
+        let rect = Rc::new(Cell::new(Rect::NOTHING));
+        let at = Rc::clone(&rect);
+        let mut fixture = Fixture::new(move |ui| {
+            let button = IconButton::new(IconId::new("refresh")).label("Refresh").shape(shape).selected(on);
+            let button = if let Some(variant) = variant { button.variant(variant) } else { button };
+            at.set(button.show(ui).response.rect);
+        });
+        fixture.settle();
+        let fills = |shapes: Vec<egui::Shape>| {
+            shapes.iter().filter(|shape| matches!(shape, egui::Shape::Rect(fill) if fill.fill.a() > 0 && fill.rect == rect.get())).count()
+        };
+        let hovered = fills(fixture.frame_shapes_with(vec![egui::Event::PointerMoved(rect.get().center())]));
+        let hovered = hovered.max(fills(fixture.settle().frame_shapes()));
+        (rect.get().size(), hovered)
+    };
+    let (square, square_fills) = shown(IconButtonShape::Square, None, false);
+    let (glyph, glyph_fills) = shown(IconButtonShape::Glyph, None, false);
+    assert!(glyph.x < square.x && glyph.y == square.y, "{glyph:?} against {square:?}");
+    assert!(square_fills > 0 && glyph_fills == 0, "{square_fills} and {glyph_fills} fills under the pointer");
+    let (_, fills) = shown(IconButtonShape::Glyph, None, true);
+    assert!(fills > 0, "the plate its ink reads on while it is on");
+    let (over, fills) = shown(IconButtonShape::Glyph, Some(IconButton::OVER_PICTURE), false);
+    assert!(over.x == over.y && fills > 0, "{over:?} with {fills} fills");
 }
 
 /// Shows `show` where a ribbon group shows its content.
