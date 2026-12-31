@@ -28,6 +28,12 @@ use std::cell::Cell;
 /// [`take_range_alert`](Self::take_range_alert); the host opens it over the dialog. The Enter or OK that commits such
 /// a value does not confirm: the dialog stays open on the closest value, and the next Enter or OK confirms. Automation
 /// ([`set_json_field`](StackDialog::set_json_field)) holds values to their ranges silently.
+///
+/// With [`new_preset`](Self::new_preset) the editor shows "Create a new preset from this pattern"; each press leaves
+/// the values as they are and raises one action for the app, `{"newPreset": <pattern id>}`, which the app takes with
+/// [`DialogHost::take_actions`](craft_ui::dialog::DialogHost::take_actions) and answers by adding a copy to its
+/// library. The copies are the app's, so Cancel does not undo them: the host keeps a press the app has not taken when
+/// the dialog closes, however it closes.
 pub struct PatternFillDialog {
     id: DialogId,
     initial: PatternFillOptions,
@@ -42,6 +48,10 @@ pub struct PatternFillDialog {
     range_alert: Option<(RangeAlert, Env)>,
     /// Whether the pointer press that committed a held value is still down: its release does not confirm either.
     held_press: bool,
+    /// The editor shows the "Create a new preset from this pattern" button.
+    new_preset: bool,
+    /// The pattern of each press of that button the app has not taken yet, oldest first.
+    new_presets: Vec<String>,
 }
 
 impl PatternFillDialog {
@@ -57,7 +67,18 @@ impl PatternFillDialog {
             open: true,
             range_alert: None,
             held_press: false,
+            new_preset: false,
+            new_presets: Vec::new(),
         }
+    }
+
+    /// Shows the "Create a new preset from this pattern" button right of the pattern picker; the app takes its presses
+    /// with [`DialogHost::take_actions`](craft_ui::dialog::DialogHost::take_actions), also after the dialog closed. Off
+    /// by default.
+    #[must_use]
+    pub fn new_preset(mut self) -> Self {
+        self.new_preset = true;
+        self
     }
 
     /// The canvas whose primary drag moves the pattern while Link with Layer is on: the body passes
@@ -189,7 +210,7 @@ impl StackDialog for PatternFillDialog {
     fn show(&mut self, ui: &mut Ui, _: &DialogStack) -> Option<DialogResult<PatternFillOptions>> {
         let env = Env::of(ui);
         let words = env.words::<PatternWords>();
-        let PatternFillDialog { current, swatches, changed, canvas, open, range_alert, held_press, .. } = self;
+        let PatternFillDialog { current, swatches, changed, canvas, open, range_alert, held_press, new_preset, new_presets, .. } = self;
         let before = current.clone();
         // A typed value held to its range in this pass: the Enter or OK that committed it does not confirm. A click on
         // OK commits the value with its press and would confirm with its release, a later pass, so the guard stays up
@@ -197,6 +218,8 @@ impl StackDialog for PatternFillDialog {
         let (down, released) = ui.input(|i| (i.pointer.any_down(), i.pointer.any_released()));
         let held_now = Cell::new(*held_press && (down || released));
         let mut held = None;
+        // The body may run twice in a pass (a measuring run, then the real one): the last run's press counts, once.
+        let mut copied = false;
         let form = FormDialog::new(words.title.clone(), Bind::bound(&mut *current))
             .opened(Bind::bound(open))
             .shaped(|dialog| dialog.close_guard(|button, _| button.role() != DialogRole::Accept || !held_now.get()));
@@ -208,7 +231,12 @@ impl StackDialog for PatternFillDialog {
                 if let (Some(canvas), true) = (*canvas, link) {
                     cx.pass_canvas_gesture(canvas, CanvasGesture::PRIMARY);
                 }
-                let shown = PatternFillEditor::new(words.pattern.clone(), Bind::bound(&mut *value), swatches).show(ui);
+                let mut editor = PatternFillEditor::new(words.pattern.clone(), Bind::bound(&mut *value), swatches);
+                if *new_preset {
+                    editor = editor.new_preset();
+                }
+                let shown = editor.show(ui);
+                copied = shown.new_preset;
                 if let Some(alert) = shown.out_of_range {
                     held_now.set(true);
                     held = Some(alert);
@@ -216,6 +244,9 @@ impl StackDialog for PatternFillDialog {
             });
             true
         });
+        if copied {
+            new_presets.push(current.pattern.clone());
+        }
         *changed = *current != before;
         *held_press = held_now.get() && down;
         if shown.accepted.is_some() || shown.closed.is_some() {
@@ -233,5 +264,11 @@ impl StackDialog for PatternFillDialog {
 
     fn key(&self) -> Option<&str> {
         Some("patternFill")
+    }
+
+    /// One `{"newPreset": <pattern id>}` per press of the "Create a new preset from this pattern" button since the
+    /// last call, oldest first, so two presses ask for two copies.
+    fn take_actions(&mut self) -> Vec<Value> {
+        std::mem::take(&mut self.new_presets).into_iter().map(|pattern| json!({ "newPreset": pattern })).collect()
     }
 }
